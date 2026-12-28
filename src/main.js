@@ -75,7 +75,7 @@ const state = {
   sims: store.get('fde_sims', {}),
   activity: store.get('fde_activity', []),
   projects: store.get('fde_projects', {}),   // { projectId: { criterionId: true } }
-  drills: store.get('fde_drills', {}),       // { promptId: { notes: {phaseId: text}, rubric: {id: true}, done } }
+  drills: store.get('fde_drills', {}),       // { promptId: { notes: {phaseId: text}, rubric: {id: true}, done, elapsedMs? } }
   stories: store.get('fde_stories', {}),     // { storyId: { situation, task, action, result } }
   storiesAwarded: store.get('fde_stories_awarded', {}),
   readRes: store.get('fde_resources', {}),   // { resourceId: true }
@@ -86,7 +86,7 @@ const state = {
   libFree: false,
   libSearch: '',
   drillLevel: 'all',
-  drillTimer: null,                          // { promptId, startedAt, elapsedBefore, running }
+  drillTimer: null,                          // { promptId, startedAt, elapsedBefore }
   revealTwist: {},
   openStations: {},
   onboard: null,
@@ -1536,8 +1536,24 @@ let tickerId = null;
 const drillState = (id) => (state.drills[id] ||= { notes: {}, rubric: {}, done: false });
 const drillElapsed = () => {
   const t = state.drillTimer;
-  return t ? t.elapsedBefore + (t.startedAt ? Date.now() - t.startedAt : 0) : 0;
+  return t ? t.elapsedBefore + (t.startedAt ? Math.max(0, Date.now() - t.startedAt) : 0) : 0;
 };
+// Store elapsed time, not the wall-clock start, so a restored timer is always paused.
+function persistDrillElapsed(id, elapsedMs) {
+  const update = (ds) => {
+    if (elapsedMs === undefined) delete ds.elapsedMs;
+    else ds.elapsedMs = elapsedMs;
+  };
+  update(drillState(id));
+  // Timer checkpoints must not overwrite newer notes or other drills saved by another tab.
+  const saved = store.get('fde_drills', {});
+  update(saved[id] ||= { notes: {}, rubric: {}, done: false });
+  store.set('fde_drills', saved);
+}
+function saveDrillTimer() {
+  const t = state.drillTimer;
+  if (t) persistDrillElapsed(t.promptId, drillElapsed());
+}
 const phaseAt = (ms) => phaseAtFor(ms, decompPhases);
 function paintClock() {
   const el = document.getElementById('drillClock');
@@ -1553,7 +1569,11 @@ function stopTickerOnly() { if (tickerId) clearInterval(tickerId); tickerId = nu
 function stopTicker() {
   stopTickerOnly();
   const t = state.drillTimer;
-  if (t?.startedAt) { t.elapsedBefore += Date.now() - t.startedAt; t.startedAt = null; }
+  if (t?.startedAt) {
+    t.elapsedBefore = drillElapsed();
+    t.startedAt = null;
+    saveDrillTimer();
+  }
 }
 
 function viewDecomp([promptId]) {
@@ -1585,10 +1605,13 @@ function viewDecomp([promptId]) {
   }
 
   const ds = drillState(d.id);
-  if (state.drillTimer && state.drillTimer.promptId !== d.id) state.drillTimer = null;
+  if (state.drillTimer?.promptId !== d.id) {
+    state.drillTimer = Number.isFinite(ds.elapsedMs) && ds.elapsedMs >= 0
+      ? { promptId: d.id, startedAt: null, elapsedBefore: ds.elapsedMs } : null;
+  }
   const t = state.drillTimer;
   const running = !!t?.startedAt;
-  const showTwist = !!state.revealTwist[d.id];
+  const showTwist = !!state.revealTwist[d.id] || !!ds.notes.twist;
   const rubricScore = decompRubric.filter((r) => ds.rubric[r.id]).length;
 
   return {
@@ -1854,10 +1877,18 @@ const ACTIONS = {
   'drill-start'(el) {
     const t = state.drillTimer;
     state.drillTimer = t && t.promptId === el.dataset.id ? { ...t, startedAt: Date.now() } : { promptId: el.dataset.id, elapsedBefore: 0, startedAt: Date.now() };
+    saveDrillTimer();
     markActive(); rerender();
   },
   'drill-pause'() { stopTicker(); rerender(); },
-  'drill-reset'() { stopTickerOnly(); state.drillTimer = null; rerender(); },
+  'drill-reset'() {
+    stopTickerOnly();
+    if (state.drillTimer) {
+      persistDrillElapsed(state.drillTimer.promptId, undefined);
+      state.drillTimer = null;
+    }
+    rerender();
+  },
   'drill-twist'(el) { state.revealTwist[el.dataset.id] = true; rerender(); },
   'drill-complete'(el) {
     const ds = drillState(el.dataset.id);
@@ -1966,6 +1997,17 @@ app.addEventListener('input', (e) => {
       award(XP.story, 'Story complete'); renderChrome(parseHash().path);
     }
   }
+});
+
+// A backgrounded mobile tab may be discarded without a pagehide event. Save a
+// checkpoint when hidden, without pausing a drill that remains open.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && state.drillTimer?.startedAt) saveDrillTimer();
+});
+window.addEventListener('pagehide', stopTicker);
+// If the browser restores this document from its history cache, repaint the paused clock.
+window.addEventListener('pageshow', (e) => {
+  if (e.persisted && document.getElementById('drillClock')) rerender();
 });
 
 window.addEventListener('beforeunload', () => { persist('fde_drills', 'drills'); persist('fde_stories', 'stories'); });
